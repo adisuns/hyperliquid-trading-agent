@@ -1,15 +1,11 @@
-"""Decision-making agent that orchestrates LLM prompts and indicator lookups.
-
-Uses the Anthropic Claude API directly for trade decisions.
-"""
-
 import asyncio
-import anthropic
-from src.config_loader import CONFIG
-from src.indicators.local_indicators import compute_all, last_n, latest
 import json
 import logging
 from datetime import datetime
+from google import genai
+from google.genai import types
+from src.config_loader import CONFIG
+from src.indicators.local_indicators import compute_all, last_n, latest
 
 
 class TradingAgent:
@@ -17,9 +13,11 @@ class TradingAgent:
 
     def __init__(self, hyperliquid=None):
         self.model = CONFIG["llm_model"]
-        self.client = anthropic.Anthropic(api_key=CONFIG["anthropic_api_key"])
+        # FIXED: Use correct genai.Client class
+        self.client = genai.Client(api_key=CONFIG["gemini_api_key"])
         self.hyperliquid = hyperliquid
-        self.sanitize_model = CONFIG.get("sanitize_model") or "claude-haiku-4-5-20251001"
+        # FIXED: Use Gemini model for sanitization
+        self.sanitize_model = CONFIG.get("sanitize_model") or "gemini-2.0-flash-lite"
         self.max_tokens = int(CONFIG.get("max_tokens") or 4096)
 
     def decide_trade(self, assets, context):
@@ -84,42 +82,79 @@ class TradingAgent:
             "- Do not emit Markdown or any extra properties.\n"
         )
 
-        tools = [{
-            "name": "fetch_indicator",
-            "description": (
-                "Fetch technical indicators computed locally from Hyperliquid candle data. "
-                "Works for ALL Hyperliquid perp markets including crypto (BTC, ETH, SOL), "
-                "commodities (OIL, GOLD, SILVER), indices (SPX), and more. "
-                "Available indicators: ema, sma, rsi, macd, bbands, atr, adx, obv, vwap, stoch_rsi, all. "
-                "Returns the latest values and recent series."
-            ),
-            "input_schema": {
-                "type": "object",
-                "properties": {
-                    "indicator": {
-                        "type": "string",
-                        "enum": ["ema", "sma", "rsi", "macd", "bbands", "atr", "adx", "obv", "vwap", "stoch_rsi", "all"],
+        # Gemini Tool Definition
+        tools = [types.Tool(
+            function_declarations=[types.FunctionDeclaration(
+                name="fetch_indicator",
+                description="Fetch technical indicators from Hyperliquid candle data.",
+                parameters={
+                    "type": "OBJECT",
+                    "properties": {
+                        "indicator": {"type": "STRING", "enum": ["ema", "sma", "rsi", "macd", "bbands", "atr", "adx", "obv", "vwap", "stoch_rsi", "all"]},
+                        "asset": {"type": "STRING"},
+                        "interval": {"type": "STRING", "enum": ["1m", "5m", "15m", "1h", "4h", "1d"]},
+                        "period": {"type": "INTEGER"}
                     },
-                    "asset": {
-                        "type": "string",
-                        "description": "Hyperliquid asset symbol, e.g. BTC, ETH, OIL, GOLD, SPX",
-                    },
-                    "interval": {
-                        "type": "string",
-                        "enum": ["1m", "5m", "15m", "1h", "4h", "1d"],
-                    },
-                    "period": {
-                        "type": "integer",
-                        "description": "Indicator period (default varies by indicator)",
-                    },
-                },
-                "required": ["indicator", "asset", "interval"],
-            },
-        }]
+                    "required": ["indicator", "asset", "interval"]
+                }
+            )]
+        )]
+        #messages = [{"role": "user", "content": context}]
+        # FIXED: Use Gemini Content/Parts structure
+        contents = [types.Content(role="user", parts=[types.Part.from_text(text=context)])]
+        
+        config = types.GenerateContentConfig(
+            system_instruction=system_prompt,
+            tools=tools if CONFIG.get("enable_tool_calling") else None,
+            max_output_tokens=self.max_tokens,
+            response_mime_type="application/json" # FIXED: Native JSON mode
+        )
 
-        messages = [{"role": "user", "content": context}]
+        for iteration in range(6):
+            try:
+                response = self.client.models.generate_content(
+                    model=self.model, contents=contents, config=config
+                )
+            except Exception as e:
+                logging.error(f"Gemini API error: {e}")
+                break
 
-        def _log_request(model, messages_to_log):
+            # Check for tool calls
+            tool_calls = [p.function_call for p in response.candidates[0].content.parts if p.function_call]
+            
+            if tool_calls:
+                # Add model's request to history
+                contents.append(response.candidates[0].content)
+                
+                tool_results_parts = []
+                for call in tool_calls:
+                    result_str = self._handle_tool_call(call.name, call.args)
+                    tool_results_parts.append(types.Part.from_function_response(
+                        name=call.name,
+                        response={"result": result_str}
+                    ))
+                
+                # Add results back to history
+                contents.append(types.Content(role="user", parts=tool_results_parts))
+                continue
+
+            # Process final text
+            return self._process_output(response.text, assets)
+
+        return self._fallback(assets)
+
+    def _process_output(self, text, assets):
+        """Final cleanup and parsing."""
+        try:
+            return json.loads(text)
+        except:
+            return self._sanitize_output(text, assets)
+
+    def _fallback(self, assets):
+        return {"reasoning": "Error", "trade_decisions": [{"asset": a, "action": "hold"} for a in assets]}
+    
+    # ... Include your existing _handle_tool_call and _sanitize_output methods here ...
+    def _log_request(model, messages_to_log):
             with open("llm_requests.log", "a", encoding="utf-8") as f:
                 f.write(f"\n\n=== {datetime.now()} ===\n")
                 f.write(f"Model: {model}\n")
@@ -130,36 +165,9 @@ class TradingAgent:
                 f.write(f"Last message role: {last.get('role')}\n")
                 f.write(f"Last message content (truncated): {content_str}\n")
 
-        enable_tools = CONFIG.get("enable_tool_calling", False)
+    enable_tools = CONFIG.get("enable_tool_calling", False)
 
-        def _call_claude(msgs, use_tools=True):
-            """Make a Claude API call with optional tool use."""
-            _log_request(self.model, msgs)
-            kwargs = {
-                "model": self.model,
-                "max_tokens": self.max_tokens,
-                "system": system_prompt,
-                "messages": msgs,
-            }
-            if use_tools and enable_tools:
-                kwargs["tools"] = tools
-            if CONFIG.get("thinking_enabled"):
-                kwargs["thinking"] = {
-                    "type": "enabled",
-                    "budget_tokens": int(CONFIG.get("thinking_budget_tokens") or 10000),
-                }
-                # When thinking is enabled, max_tokens must be larger
-                kwargs["max_tokens"] = max(self.max_tokens, 16000)
-
-            response = self.client.messages.create(**kwargs)
-            logging.info("Claude response: stop_reason=%s, usage=%s",
-                        response.stop_reason, response.usage)
-            with open("llm_requests.log", "a", encoding="utf-8") as f:
-                f.write(f"Response stop_reason: {response.stop_reason}\n")
-                f.write(f"Usage: input={response.usage.input_tokens}, output={response.usage.output_tokens}\n")
-            return response
-
-        def _handle_tool_call(tool_name, tool_input):
+    def _handle_tool_call(self, tool_name, tool_input):
             """Execute a tool call and return the result string."""
             if tool_name != "fetch_indicator":
                 return json.dumps({"error": f"Unknown tool: {tool_name}"})
@@ -227,157 +235,39 @@ class TradingAgent:
                 logging.error("Tool call error: %s", ex)
                 return json.dumps({"error": str(ex)})
 
-        def _sanitize_output(raw_content: str, assets_list):
-            """Use a cheap Claude model to normalize malformed output."""
-            try:
-                response = self.client.messages.create(
-                    model=self.sanitize_model,
-                    max_tokens=2048,
-                    system=(
-                        "You are a strict JSON normalizer. Return ONLY a JSON object with two keys: "
-                        "\"reasoning\" (string) and \"trade_decisions\" (array). "
-                        "Each trade_decisions item must have: asset, action (buy/sell/hold), "
-                        "allocation_usd (number), order_type (\"market\" or \"limit\"), "
-                        "limit_price (number or null), tp_price (number or null), sl_price (number or null), "
-                        "exit_plan (string), rationale (string). "
-                        f"Valid assets: {json.dumps(list(assets_list))}. "
-                        "If input is wrapped in markdown or has prose, extract just the JSON. Do not add fields."
-                    ),
-                    messages=[{"role": "user", "content": raw_content}],
+    def _sanitize_output(self, raw_content: str, assets_list):
+        """Use Gemini to normalize malformed output into valid trading JSON."""
+        try:
+            # Define the normalization instruction
+            system_instr = (
+                "You are a strict JSON normalizer. Return ONLY a JSON object with two keys: "
+                "\"reasoning\" (string) and \"trade_decisions\" (array). "
+                "Each trade_decisions item must have: asset, action (buy/sell/hold), "
+                "allocation_usd (number), order_type (\"market\" or \"limit\"), "
+                "limit_price (number or null), tp_price (number or null), sl_price (number or null), "
+                "exit_plan (string), rationale (string). "
+                f"Valid assets: {json.dumps(list(assets_list))}. "
+                "If input is wrapped in markdown or has prose, extract just the JSON. Do not add fields."
+            )
+
+            # Execute call using Gemini SDK
+            response = self.client.models.generate_content(
+                model=self.sanitize_model,
+                contents=[types.Content(role="user", parts=[types.Part.from_text(text=raw_content)])],
+                config=types.GenerateContentConfig(
+                    system_instruction=system_instr,
+                    max_output_tokens=2048,
+                    response_mime_type="application/json" # Forces valid JSON output
                 )
-                content = ""
-                for block in response.content:
-                    if block.type == "text":
-                        content += block.text
-                parsed = json.loads(content)
-                if isinstance(parsed, dict) and "trade_decisions" in parsed:
-                    return parsed
-                return {"reasoning": "", "trade_decisions": []}
-            except Exception as se:
-                logging.error("Sanitize failed: %s", se)
-                return {"reasoning": "", "trade_decisions": []}
+            )
 
-        # Main loop: up to 6 iterations to handle tool calls
-        for iteration in range(6):
-            try:
-                response = _call_claude(messages)
-            except anthropic.APIError as e:
-                logging.error("Claude API error: %s", e)
-                with open("llm_requests.log", "a", encoding="utf-8") as f:
-                    f.write(f"API Error: {e}\n")
-                break
+            # Extract and parse the response text
+            parsed = json.loads(response.text)
+            if isinstance(parsed, dict) and "trade_decisions" in parsed:
+                return parsed
+            
+            return {"reasoning": "Malformed sanitized output", "trade_decisions": []}
 
-            # Check if the response contains tool use
-            tool_use_blocks = [b for b in response.content if b.type == "tool_use"]
-            text_blocks = [b for b in response.content if b.type == "text"]
-
-            if tool_use_blocks and response.stop_reason == "tool_use":
-                # Build assistant message with all content blocks
-                assistant_content = []
-                for block in response.content:
-                    if block.type == "text":
-                        assistant_content.append({"type": "text", "text": block.text})
-                    elif block.type == "tool_use":
-                        assistant_content.append({
-                            "type": "tool_use",
-                            "id": block.id,
-                            "name": block.name,
-                            "input": block.input,
-                        })
-                    elif block.type == "thinking":
-                        assistant_content.append({
-                            "type": "thinking",
-                            "thinking": block.thinking,
-                        })
-                messages.append({"role": "assistant", "content": assistant_content})
-
-                # Process each tool call
-                tool_results = []
-                for block in tool_use_blocks:
-                    result_str = _handle_tool_call(block.name, block.input)
-                    tool_results.append({
-                        "type": "tool_result",
-                        "tool_use_id": block.id,
-                        "content": result_str,
-                    })
-                messages.append({"role": "user", "content": tool_results})
-                continue
-
-            # No tool calls — parse the text response as JSON
-            raw_text = ""
-            for block in text_blocks:
-                raw_text += block.text
-
-            if not raw_text.strip():
-                logging.error("Empty response from Claude")
-                break
-
-            # Strip markdown code fences if present
-            cleaned = raw_text.strip()
-            if cleaned.startswith("```"):
-                # Remove opening fence (```json or ```)
-                first_newline = cleaned.index("\n")
-                cleaned = cleaned[first_newline + 1:]
-            if cleaned.endswith("```"):
-                cleaned = cleaned[:-3].rstrip()
-
-            try:
-                parsed = json.loads(cleaned)
-                if not isinstance(parsed, dict):
-                    logging.error("Expected dict, got: %s; attempting sanitize", type(parsed))
-                    return _sanitize_output(raw_text, assets)
-
-                reasoning_text = parsed.get("reasoning", "") or ""
-                decisions = parsed.get("trade_decisions")
-
-                if isinstance(decisions, list):
-                    normalized = []
-                    for item in decisions:
-                        if isinstance(item, dict):
-                            item.setdefault("allocation_usd", 0.0)
-                            item.setdefault("order_type", "market")
-                            item.setdefault("limit_price", None)
-                            item.setdefault("tp_price", None)
-                            item.setdefault("sl_price", None)
-                            item.setdefault("exit_plan", "")
-                            item.setdefault("rationale", "")
-                            normalized.append(item)
-                    return {"reasoning": reasoning_text, "trade_decisions": normalized}
-
-                logging.error("trade_decisions missing or invalid; attempting sanitize")
-                sanitized = _sanitize_output(raw_text, assets)
-                if sanitized.get("trade_decisions"):
-                    return sanitized
-                return {"reasoning": reasoning_text, "trade_decisions": []}
-
-            except (json.JSONDecodeError, KeyError, ValueError, TypeError) as e:
-                logging.error("JSON parse error: %s, content: %s", e, raw_text[:200])
-                sanitized = _sanitize_output(raw_text, assets)
-                if sanitized.get("trade_decisions"):
-                    return sanitized
-                return {
-                    "reasoning": "Parse error",
-                    "trade_decisions": [{
-                        "asset": a,
-                        "action": "hold",
-                        "allocation_usd": 0.0,
-                        "tp_price": None,
-                        "sl_price": None,
-                        "exit_plan": "",
-                        "rationale": "Parse error"
-                    } for a in assets]
-                }
-
-        # Exhausted tool loop
-        return {
-            "reasoning": "tool loop cap",
-            "trade_decisions": [{
-                "asset": a,
-                "action": "hold",
-                "allocation_usd": 0.0,
-                "tp_price": None,
-                "sl_price": None,
-                "exit_plan": "",
-                "rationale": "tool loop cap"
-            } for a in assets]
-        }
+        except Exception as se:
+            logging.error("Sanitize failed: %s", se)
+            return {"reasoning": f"Sanitization error: {str(se)}", "trade_decisions": []}
